@@ -2,6 +2,7 @@
 import streamlit as st
 import pandas as pd
 import pickle
+import requests
 from pathlib import Path
 
 # --------------------------------
@@ -13,6 +14,8 @@ st.set_page_config(
     page_icon="🎬",
     layout="wide"
 )
+
+BASE_DIR = Path(__file__).resolve().parent
 
 # --------------------------------
 # CUSTOM CSS
@@ -40,16 +43,17 @@ h1 {
 
 .movie-card {
     background: #1c2030;
-    padding: 18px;
+    padding: 15px;
     border-radius: 12px;
     border: 1px solid #34394d;
-    min-height: 145px;
+    min-height: 125px;
     text-align: center;
+    margin-top: 10px;
 }
 
 .movie-title {
     color: white;
-    font-size: 17px;
+    font-size: 15px;
     font-weight: bold;
     margin-bottom: 12px;
 }
@@ -72,8 +76,6 @@ h1 {
 # LOAD PROJECT FILES
 # --------------------------------
 
-BASE_DIR = Path(__file__).resolve().parent
-
 @st.cache_resource
 def load_data():
 
@@ -89,28 +91,87 @@ def load_data():
 try:
     movies, recommendations = load_data()
 
-except FileNotFoundError as e:
-    st.error(f"Required project file not found: {e.filename}")
-    st.stop()
-
 except Exception as e:
-    st.error(f"Error loading project files: {e}")
+    st.error(f"Unable to load project files: {e}")
     st.stop()
 
-
-# --------------------------------
-# VALIDATE DATA
-# --------------------------------
-
-required_columns = {"id", "title"}
-
-if not required_columns.issubset(movies.columns):
-    st.error("Movie data must contain 'id' and 'title' columns.")
+if not {"id", "title"}.issubset(movies.columns):
+    st.error("Movie data must contain id and title columns.")
     st.stop()
 
 if len(movies) != len(recommendations):
     st.error("Movie data and recommendation file do not match.")
     st.stop()
+
+# --------------------------------
+# WIKIPEDIA POSTER LOOKUP
+# --------------------------------
+
+@st.cache_data(ttl=86400, show_spinner=False)
+def get_movie_poster(title):
+
+    api_url = "https://en.wikipedia.org/w/api.php"
+
+    headers = {
+        "User-Agent": "CineMatchMovieRecommender/1.0"
+    }
+
+    try:
+        # Search for the movie's Wikipedia page
+        search_response = requests.get(
+            api_url,
+            params={
+                "action": "query",
+                "list": "search",
+                "srsearch": f'"{title}" film',
+                "srlimit": 5,
+                "format": "json"
+            },
+            headers=headers,
+            timeout=8
+        )
+
+        search_response.raise_for_status()
+
+        results = search_response.json()["query"]["search"]
+
+        if not results:
+            return None
+
+        # Check the search results for a page thumbnail
+        for result in results:
+
+            page_id = result["pageid"]
+
+            image_response = requests.get(
+                api_url,
+                params={
+                    "action": "query",
+                    "pageids": page_id,
+                    "prop": "pageimages",
+                    "piprop": "thumbnail",
+                    "pithumbsize": 500,
+                    "format": "json"
+                },
+                headers=headers,
+                timeout=8
+            )
+
+            image_response.raise_for_status()
+
+            pages = image_response.json()["query"]["pages"]
+
+            page = pages.get(str(page_id), {})
+
+            thumbnail = page.get("thumbnail", {}).get("source")
+
+            if thumbnail:
+                return thumbnail
+
+    except (requests.RequestException, ValueError, KeyError):
+        return None
+
+    return None
 
 
 # --------------------------------
@@ -136,10 +197,8 @@ def recommend(movie_title):
 
         if 0 <= index < len(movies):
 
-            recommended_title = movies.iloc[index]["title"]
-
             output.append({
-                "title": recommended_title,
+                "title": movies.iloc[index]["title"],
                 "score": score
             })
 
@@ -150,7 +209,10 @@ def recommend(movie_title):
 # HEADER
 # --------------------------------
 
-st.markdown("<h1>🎬 CineMatch</h1>", unsafe_allow_html=True)
+st.markdown(
+    "<h1>🎬 CineMatch</h1>",
+    unsafe_allow_html=True
+)
 
 st.markdown(
     '<div class="subtitle">'
@@ -171,14 +233,20 @@ movie_list = sorted(
     movies["title"].dropna().unique().tolist()
 )
 
+default_index = (
+    movie_list.index("Avatar")
+    if "Avatar" in movie_list
+    else 0
+)
+
 selected_movie = st.selectbox(
     "Choose a movie:",
     movie_list,
-    index=movie_list.index("Avatar") if "Avatar" in movie_list else 0
+    index=default_index
 )
 
 # --------------------------------
-# RECOMMENDATION BUTTON
+# RECOMMENDATIONS WITH POSTERS
 # --------------------------------
 
 if st.button("✨ Recommend Movies", use_container_width=True):
@@ -187,7 +255,7 @@ if st.button("✨ Recommend Movies", use_container_width=True):
 
     if results:
 
-        st.success(f"Movies similar to **{selected_movie}**")
+        st.success(f"Movies similar to {selected_movie}")
 
         st.markdown("### 🎯 Your Top 5 Recommendations")
 
@@ -198,6 +266,34 @@ if st.button("✨ Recommend Movies", use_container_width=True):
         ):
 
             with column:
+
+                poster_url = get_movie_poster(movie["title"])
+
+                if poster_url:
+                    st.image(
+                        poster_url,
+                        caption=movie["title"],
+                        width="stretch"
+                    )
+                else:
+                    st.markdown(
+                        """
+                        <div style="
+                            height:230px;
+                            background:#252a3a;
+                            border-radius:10px;
+                            display:flex;
+                            align-items:center;
+                            justify-content:center;
+                            color:#aaaaaa;
+                            font-size:45px;">
+                            🎬
+                        </div>
+                        """,
+                        unsafe_allow_html=True
+                    )
+
+                    st.caption("Poster unavailable")
 
                 st.markdown(
                     f"""
@@ -216,9 +312,8 @@ if st.button("✨ Recommend Movies", use_container_width=True):
     else:
         st.warning("No recommendations found.")
 
-
 # --------------------------------
-# PROJECT INFORMATION
+# ABOUT SECTION
 # --------------------------------
 
 st.divider()
